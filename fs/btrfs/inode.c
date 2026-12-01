@@ -1841,6 +1841,42 @@ static int can_nocow_file_extent(struct btrfs_path *path,
 	if (ret != 0)
 		goto out;
 
+	/*
+	 * After a filesystem error nothing is committed any more, so the trees
+	 * in memory can stay different from what the next mount restores from
+	 * the committed trees and a synced log. The NOCOW checks use the trees
+	 * in memory, so they can allow a NOCOW write over data that log replay
+	 * restores. For example:
+	 *
+	 * - A fast fsync logged a write to a PREALLOC extent, and the ordered
+	 *   extent then failed before marking the range written. The extent is
+	 *   still PREALLOC in memory, with no checksums in the csum tree, but
+	 *   log replay marks it written, with the logged checksums.
+	 *
+	 * - A file got a clone of this extent and was fsynced in the
+	 *   transaction that aborted. The cleanup of that transaction drops
+	 *   its delayed refs, so btrfs_cross_ref_exist() can miss the clone,
+	 *   but log replay restores it.
+	 *
+	 * In both examples the error is visible by the time of this test. The
+	 * failed ordered extent makes sure it is set before it completes, and
+	 * writes to its range wait for the ordered extent. The cleanup runs in
+	 * another task: it sets the error, or has seen it set, before it drops
+	 * the delayed refs under locks that btrfs_cross_ref_exist() also takes,
+	 * so if the lookup missed a ref that the cleanup dropped, the error is
+	 * visible once the lookup returns. A test before the lookup could pass
+	 * just before the cleanup runs, and the lookup could then miss the
+	 * clone.
+	 *
+	 * Return an error rather than 0: nothing written after the error can be
+	 * committed, so writeback fails the range instead of allocating new
+	 * extents for it.
+	 */
+	if (unlikely(BTRFS_FS_ERROR(root->fs_info))) {
+		ret = -EROFS;
+		goto out;
+	}
+
 	if (args->free_path) {
 		/*
 		 * We don't need the path anymore, plus through the
