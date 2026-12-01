@@ -1792,6 +1792,16 @@ static int can_nocow_file_extent(struct btrfs_path *path,
 	if (args->writeback_path && atomic_read(&root->snapshot_force_cow))
 		goto out;
 
+	/*
+	 * After an error the transaction can't commit, so a NOCOW write can't
+	 * be made durable, but it could overwrite logged data: a failed
+	 * ordered extent leaves its prealloc extent unwritten in the subvolume
+	 * tree. That ordered extent sets the error before it completes, and
+	 * writes to its range wait for it.
+	 */
+	if (unlikely(BTRFS_FS_ERROR(root->fs_info)))
+		goto out;
+
 	fi = btrfs_item_ptr(leaf, path->slots[0], struct btrfs_file_extent_item);
 	extent_type = btrfs_file_extent_type(leaf, fi);
 
@@ -3174,6 +3184,21 @@ static int insert_ordered_extent_file_extent(struct btrfs_trans_handle *trans,
 }
 
 /*
+ * The log may already reference this extent, so keep it out of the free space
+ * cache until log replay at the next mount.
+ */
+static void keep_logged_extent(struct btrfs_ordered_extent *oe)
+{
+	struct btrfs_fs_info *fs_info = oe->inode->root->fs_info;
+	struct btrfs_block_group *bg;
+
+	bg = btrfs_lookup_block_group(fs_info, oe->disk_bytenr);
+	ASSERT(bg);
+	btrfs_free_reserved_bytes(bg, oe->disk_num_bytes, true);
+	btrfs_put_block_group(bg);
+}
+
+/*
  * As ordered data IO finishes, this gets called so we can finish
  * an ordered extent if the range of bytes in the file it covers are
  * fully written.
@@ -3192,6 +3217,7 @@ int btrfs_finish_one_ordered(struct btrfs_ordered_extent *ordered_extent)
 	u64 logical_len = ordered_extent->num_bytes;
 	u64 unwritten_start;
 	bool truncated = false;
+	bool logged = false;
 	bool clear_reserved_extent = true;
 	unsigned int clear_bits = 0;
 
@@ -3353,6 +3379,24 @@ out:
 			btrfs_mark_ordered_extent_error(ordered_extent);
 
 		/*
+		 * A fast fsync may have logged this extent. Pairs with the end
+		 * of btrfs_log_changed_extents().
+		 *
+		 * Unless this was a NOCOW write, the log is then the only record
+		 * of the data, so the transaction must not commit and drop it.
+		 * Failures after joining it abort it, and a failed join means the
+		 * filesystem already has an error, unless allocating the handle
+		 * failed. Set the error for that case.
+		 */
+		if (ret && !test_bit(BTRFS_ORDERED_NOCOW, &ordered_extent->flags)) {
+			spin_lock(&inode->ordered_tree_lock);
+			logged = test_bit(BTRFS_ORDERED_LOGGED, &ordered_extent->flags);
+			spin_unlock(&inode->ordered_tree_lock);
+			if (logged && !BTRFS_FS_ERROR(fs_info))
+				btrfs_handle_fs_error(fs_info, ret, NULL);
+		}
+
+		/*
 		 * Drop extent maps for the part of the extent we didn't write.
 		 * On error the written part is freed below as well, so drop
 		 * its maps too.
@@ -3376,18 +3420,22 @@ out:
 		    clear_reserved_extent &&
 		    !test_bit(BTRFS_ORDERED_NOCOW, &ordered_extent->flags) &&
 		    !test_bit(BTRFS_ORDERED_PREALLOC, &ordered_extent->flags)) {
-			/*
-			 * Discard the range before returning it back to the
-			 * free space pool
-			 */
-			if (ret && btrfs_test_opt(fs_info, DISCARD_SYNC))
-				btrfs_discard_extent(fs_info,
-						ordered_extent->disk_bytenr,
-						ordered_extent->disk_num_bytes,
-						NULL, true);
-			btrfs_free_reserved_extent(fs_info,
-					ordered_extent->disk_bytenr,
-					ordered_extent->disk_num_bytes, true);
+			const u64 disk_bytenr = ordered_extent->disk_bytenr;
+			const u64 disk_num_bytes = ordered_extent->disk_num_bytes;
+
+			if (logged) {
+				keep_logged_extent(ordered_extent);
+			} else {
+				/*
+				 * Discard the range before returning it to the
+				 * free space pool.
+				 */
+				if (ret && btrfs_test_opt(fs_info, DISCARD_SYNC))
+					btrfs_discard_extent(fs_info, disk_bytenr,
+							     disk_num_bytes, NULL, true);
+				btrfs_free_reserved_extent(fs_info, disk_bytenr,
+							   disk_num_bytes, true);
+			}
 			/*
 			 * Actually free the qgroup rsv which was released when
 			 * the ordered extent was created.
