@@ -1792,6 +1792,16 @@ static int can_nocow_file_extent(struct btrfs_path *path,
 	if (args->writeback_path && atomic_read(&root->snapshot_force_cow))
 		goto out;
 
+	/*
+	 * After an error the transaction can't commit, so a NOCOW write can't
+	 * be made durable, but it could overwrite logged data: a failed
+	 * ordered extent leaves its prealloc extent unwritten in the subvolume
+	 * tree. That ordered extent sets the error before it completes, and
+	 * writes to its range wait for it.
+	 */
+	if (unlikely(BTRFS_FS_ERROR(root->fs_info)))
+		goto out;
+
 	fi = btrfs_item_ptr(leaf, path->slots[0], struct btrfs_file_extent_item);
 	extent_type = btrfs_file_extent_type(leaf, fi);
 
